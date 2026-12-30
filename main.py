@@ -9,7 +9,7 @@ import shutil
 import os
 import sys
 from typing import List
-from datetime import datetime
+from datetime import datetime, date
 
 # --- DB CONNECTION HELPER ---
 from contextlib import contextmanager, asynccontextmanager
@@ -689,6 +689,40 @@ def _get_fee_for_month(fee_settings, cls, month):
     month_idx = ACADEMIC_ORDER.index(month) if month in ACADEMIC_ORDER else 0
     return new_rate if month_idx >= from_idx else old_rate
 
+def _get_academic_start_year(cursor):
+    cursor.execute("SELECT value FROM system_settings WHERE key = 'academic_year'")
+    row = cursor.fetchone()
+    if row and row[0]:
+        try:
+            start_str = str(row[0]).split("-")[0].strip()
+            if len(start_str) == 4 and start_str.isdigit():
+                return int(start_str)
+        except Exception:
+            pass
+    today = date.today()
+    return today.year if today.month >= 4 else today.year - 1
+
+def _get_billing_start_index(admission_date_str, academic_start_year):
+    """First ACADEMIC_ORDER index (0=April..11=March, 12+=none) owed by a student.
+    Joining before the 25th bills from the joining month; on/after the 25th bills from the next month.
+    """
+    if not admission_date_str:
+        return 0
+    try:
+        adm_date = date.fromisoformat(str(admission_date_str).strip()[:10])
+    except ValueError:
+        return 0
+
+    if adm_date.day < 25:
+        bill_year, bill_month = adm_date.year, adm_date.month
+    elif adm_date.month == 12:
+        bill_year, bill_month = adm_date.year + 1, 1
+    else:
+        bill_year, bill_month = adm_date.year, adm_date.month + 1
+
+    offset = (bill_year * 12 + bill_month) - (academic_start_year * 12 + 4)
+    return max(0, offset)
+
 @app.get("/reports/pending-fees")
 def get_pending_fees(class_std: str, month: str, division: str = ""):
     try:
@@ -696,7 +730,8 @@ def get_pending_fees(class_std: str, month: str, division: str = ""):
         with get_db() as connection:
             cursor = connection.cursor()
             fee_settings = _load_fee_settings(cursor)
-            query = "SELECT id, name, admission_number, father_phone FROM students WHERE class_standard = ? AND is_active = 1"
+            academic_start_year = _get_academic_start_year(cursor)
+            query = "SELECT id, name, admission_number, father_phone, admission_date FROM students WHERE class_standard = ? AND is_active = 1"
             params = [class_std]
             if division:
                 query += " AND division = ?"
@@ -707,7 +742,12 @@ def get_pending_fees(class_std: str, month: str, division: str = ""):
             required_months = ACADEMIC_ORDER[:target_index+1]
             defaulters = []
             for student in students:
-                student_id, name, adm, phone = student
+                student_id, name, adm, phone, admission_date = student
+                start_idx = _get_billing_start_index(admission_date, academic_start_year)
+                student_required_months = required_months[start_idx:]
+                if not student_required_months:
+                    continue
+
                 cursor.execute("SELECT month_year, amount FROM fees WHERE student_id = ?", (student_id,))
                 paid_by_month = {}
                 for paid_str, amount in cursor.fetchall():
@@ -727,7 +767,7 @@ def get_pending_fees(class_std: str, month: str, division: str = ""):
 
                 pending_months = []
                 total_due = 0.0
-                for req_month in required_months:
+                for req_month in student_required_months:
                     if req_month in exempt_month_names:
                         continue
                     required_amount = _get_fee_for_month(fee_settings, class_std, req_month)
@@ -750,10 +790,14 @@ def get_monthly_defaulters():
         with get_db() as connection:
             cursor = connection.cursor()
             fee_settings = _load_fee_settings(cursor)
+            academic_start_year = _get_academic_start_year(cursor)
 
             # Get all active students
-            cursor.execute("SELECT id, class_standard FROM students WHERE is_active = 1")
-            students = cursor.fetchall()
+            cursor.execute("SELECT id, class_standard, admission_date FROM students WHERE is_active = 1")
+            students = [
+                (sid, cls, _get_billing_start_index(adm_date, academic_start_year))
+                for sid, cls, adm_date in cursor.fetchall()
+            ]
 
             # Get all fee records and sum amounts paid per (student_id, month)
             cursor.execute("SELECT student_id, month_year, amount FROM fees")
@@ -771,7 +815,6 @@ def get_monthly_defaulters():
             exempt = {(sid, m) for sid, my in cursor.fetchall() for m in ACADEMIC_ORDER if my and m in my}
 
             # Only count months that have already passed
-            from datetime import date
             today = date.today()
             current_month = today.month
             # Academic months that have passed (April=4 to current month)
@@ -794,12 +837,14 @@ def get_monthly_defaulters():
 
             # Count defaulters per month (only passed months)
             result = {}
-            for m in ACADEMIC_ORDER:
+            for month_idx, m in enumerate(ACADEMIC_ORDER):
                 if m not in passed_months:
                     result[m] = 0
                     continue
                 count = 0
-                for sid, cls in students:
+                for sid, cls, start_idx in students:
+                    if month_idx < start_idx:
+                        continue
                     required_amount = _get_fee_for_month(fee_settings, cls, m)
                     if (sid, m) not in exempt and round(required_amount - paid_totals.get((sid, m), 0.0), 2) > 0:
                         count += 1
@@ -826,7 +871,7 @@ def get_monthly_attendance_report(class_std: str, month: str, year: str, session
         
         # 2. Convert Month Name to YYYY-MM format
         try:
-            from datetime import datetime
+            from datetime import datetime, date
             m_int = datetime.strptime(month, "%B").month
             month_str = f"{year}-{m_int:02d}"
         except ValueError:
