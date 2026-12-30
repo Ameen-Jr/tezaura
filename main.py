@@ -767,6 +767,9 @@ def get_monthly_defaulters():
                         key = (sid, m)
                         paid_totals[key] = paid_totals.get(key, 0.0) + paid_amount
 
+            cursor.execute("SELECT student_id, month_year FROM fee_exemptions")
+            exempt = {(sid, m) for sid, my in cursor.fetchall() for m in ACADEMIC_ORDER if my and m in my}
+
             # Only count months that have already passed
             from datetime import date
             today = date.today()
@@ -798,7 +801,7 @@ def get_monthly_defaulters():
                 count = 0
                 for sid, cls in students:
                     required_amount = _get_fee_for_month(fee_settings, cls, m)
-                    if round(required_amount - paid_totals.get((sid, m), 0.0), 2) > 0:
+                    if (sid, m) not in exempt and round(required_amount - paid_totals.get((sid, m), 0.0), 2) > 0:
                         count += 1
                 result[m] = count
 
