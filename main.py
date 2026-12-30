@@ -914,16 +914,19 @@ def mark_attendance(data: DailyAttendanceSchema):
     try:
         with get_db() as connection:
             cursor = connection.cursor()
-            
-            # Delete existing records for THIS Date AND Session
-            cursor.execute("DELETE FROM attendance WHERE date = ? AND session = ?", (data.date, data.session))
-            
-            for record in data.records:
-                cursor.execute("""
-                    INSERT INTO attendance (student_id, date, status, session) 
-                    VALUES (?, ?, ?, ?)
-                """, (record.student_id, data.date, record.status, data.session))
-            
+
+            if data.records:
+                # Delete and replace only the submitted students' records for THIS Date AND Session
+                records_by_student = {record.student_id: record.status for record in data.records}
+                cursor.executemany(
+                    "DELETE FROM attendance WHERE student_id = ? AND date = ? AND session = ?",
+                    [(student_id, data.date, data.session) for student_id in records_by_student],
+                )
+                cursor.executemany(
+                    "INSERT INTO attendance (student_id, date, status, session) VALUES (?, ?, ?, ?)",
+                    [(student_id, data.date, status, data.session) for student_id, status in records_by_student.items()],
+                )
+
             connection.commit()
             return {"status": "success", "message": f"{data.session} Attendance Saved!"}
     except Exception as e: raise HTTPException(status_code=500, detail=str(e))
@@ -2412,4 +2415,4 @@ if __name__ == "__main__":
         sys.stdout = open(os.devnull, 'w')
 
     import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=8000, log_config=None)
+    uvicorn.run(app, host="127.0.0.1", port=8000, log_config=None)
