@@ -660,12 +660,42 @@ def get_class_index(class_std: str, division: str = ""):
             return {"class": class_std, "division": division, "total_students": len(boys) + len(girls), "boys": boys, "girls": girls}
     except Exception as e: raise HTTPException(status_code=500, detail=str(e))
 
+def _load_fee_settings(cursor):
+    fee_keys = [
+        'fee_class_8', 'fee_class_9', 'fee_class_10',
+        'fee_class_8_old', 'fee_class_9_old', 'fee_class_10_old',
+        'fee_class_8_from', 'fee_class_9_from', 'fee_class_10_from'
+    ]
+    placeholders = ','.join('?' for _ in fee_keys)
+    cursor.execute(f"SELECT key, value FROM system_settings WHERE key IN ({placeholders})", fee_keys)
+    fee_settings = {
+        "fee_class_8": 550, "fee_class_9": 550, "fee_class_10": 600,
+        "fee_class_8_old": 550, "fee_class_9_old": 550, "fee_class_10_old": 600,
+        "fee_class_8_from": "April", "fee_class_9_from": "April", "fee_class_10_from": "April"
+    }
+    for row in cursor.fetchall():
+        key, value = row[0], row[1]
+        fee_settings[key] = value if key.endswith("_from") else int(value)
+    return fee_settings
+
+def _get_fee_for_month(fee_settings, cls, month):
+    new_rate = fee_settings.get(f"fee_class_{cls}", 550)
+    old_rate = fee_settings.get(f"fee_class_{cls}_old", new_rate)
+    from_month = fee_settings.get(f"fee_class_{cls}_from", "April")
+    if from_month == "April":
+        return new_rate
+    # Compare month positions in academic order
+    from_idx = ACADEMIC_ORDER.index(from_month) if from_month in ACADEMIC_ORDER else 0
+    month_idx = ACADEMIC_ORDER.index(month) if month in ACADEMIC_ORDER else 0
+    return new_rate if month_idx >= from_idx else old_rate
+
 @app.get("/reports/pending-fees")
 def get_pending_fees(class_std: str, month: str, division: str = ""):
     try:
         if month not in ACADEMIC_ORDER: raise HTTPException(status_code=400, detail="Invalid Month")
         with get_db() as connection:
             cursor = connection.cursor()
+            fee_settings = _load_fee_settings(cursor)
             query = "SELECT id, name, admission_number, father_phone FROM students WHERE class_standard = ? AND is_active = 1"
             params = [class_std]
             if division:
@@ -678,54 +708,37 @@ def get_pending_fees(class_std: str, month: str, division: str = ""):
             defaulters = []
             for student in students:
                 student_id, name, adm, phone = student
-                cursor.execute("SELECT month_year FROM fees WHERE student_id = ?", (student_id,))
-                paid_records = cursor.fetchall()
-                paid_month_names = []
-                for record in paid_records:
-                    paid_str = record[0]
+                cursor.execute("SELECT month_year, amount FROM fees WHERE student_id = ?", (student_id,))
+                paid_by_month = {}
+                for paid_str, amount in cursor.fetchall():
+                    if not paid_str:
+                        continue
+                    paid_amount = float(amount or 0)
                     for m in ACADEMIC_ORDER:
-                        if m in paid_str: paid_month_names.append(m)
-                pending_months = []            
-                fee_keys = [
-                    'fee_class_8', 'fee_class_9', 'fee_class_10',
-                    'fee_class_8_old', 'fee_class_9_old', 'fee_class_10_old',
-                    'fee_class_8_from', 'fee_class_9_from', 'fee_class_10_from'
-                ]
-                placeholders = ','.join('?' for _ in fee_keys)
-                cursor.execute(f"SELECT key, value FROM system_settings WHERE key IN ({placeholders})", fee_keys)
-                fee_rows = cursor.fetchall()
-                fee_settings = {
-                    "fee_class_8": 550, "fee_class_9": 550, "fee_class_10": 600,
-                    "fee_class_8_old": 550, "fee_class_9_old": 550, "fee_class_10_old": 600,
-                    "fee_class_8_from": "April", "fee_class_9_from": "April", "fee_class_10_from": "April"
-                }
-                for row in fee_rows:
-                    key, value = row[0], row[1]
-                    fee_settings[key] = value if key.endswith("_from") else int(value)
+                        if m in paid_str:
+                            paid_by_month[m] = paid_by_month.get(m, 0.0) + paid_amount
 
-                def get_fee_for_month(cls, month):
-                    new_rate = fee_settings.get(f"fee_class_{cls}", 550)
-                    old_rate = fee_settings.get(f"fee_class_{cls}_old", new_rate)
-                    from_month = fee_settings.get(f"fee_class_{cls}_from", "April")
-                    if from_month == "April":
-                        return new_rate
-                    # Compare month positions in academic order
-                    from_idx = ACADEMIC_ORDER.index(from_month) if from_month in ACADEMIC_ORDER else 0
-                    month_idx = ACADEMIC_ORDER.index(month) if month in ACADEMIC_ORDER else 0
-                    return new_rate if month_idx >= from_idx else old_rate
-                total_due = 0
                 # Get exempt months for this student
                 cursor.execute("SELECT month_year FROM fee_exemptions WHERE student_id = ?", (student_id,))
                 exempt_month_names = []
                 for er in cursor.fetchall():
                     for m in ACADEMIC_ORDER:
-                        if m in er[0]: exempt_month_names.append(m)
+                        if er[0] and m in er[0]: exempt_month_names.append(m)
 
+                pending_months = []
+                total_due = 0.0
                 for req_month in required_months:
-                    if req_month not in paid_month_names and req_month not in exempt_month_names:
+                    if req_month in exempt_month_names:
+                        continue
+                    required_amount = _get_fee_for_month(fee_settings, class_std, req_month)
+                    balance = round(required_amount - paid_by_month.get(req_month, 0.0), 2)
+                    if balance > 0:
                         pending_months.append(req_month)
-                        total_due += get_fee_for_month(class_std, req_month)
+                        total_due += balance
                 if pending_months:
+                    total_due = round(total_due, 2)
+                    if total_due.is_integer():
+                        total_due = int(total_due)
                     defaulters.append({"name": name, "adm": adm, "phone": phone, "pending_months": pending_months, "total_due": total_due})
             defaulters.sort(key=lambda x: x["total_due"], reverse=True)
             return {"class": class_std, "month_upto": month, "defaulters": defaulters}
@@ -736,22 +749,23 @@ def get_monthly_defaulters():
     try:
         with get_db() as connection:
             cursor = connection.cursor()
+            fee_settings = _load_fee_settings(cursor)
 
             # Get all active students
             cursor.execute("SELECT id, class_standard FROM students WHERE is_active = 1")
             students = cursor.fetchall()
 
-            # Get all fee records
-            cursor.execute("SELECT student_id, month_year FROM fees")
-            fee_rows = cursor.fetchall()
-
-            # Build a set of (student_id, month) pairs that have paid
-            paid_set = set()
-            for row in fee_rows:
-                sid, month_year = row[0], row[1]
+            # Get all fee records and sum amounts paid per (student_id, month)
+            cursor.execute("SELECT student_id, month_year, amount FROM fees")
+            paid_totals = {}
+            for sid, month_year, amount in cursor.fetchall():
+                if not month_year:
+                    continue
+                paid_amount = float(amount or 0)
                 for m in ACADEMIC_ORDER:
                     if m in month_year:
-                        paid_set.add((sid, m))
+                        key = (sid, m)
+                        paid_totals[key] = paid_totals.get(key, 0.0) + paid_amount
 
             # Only count months that have already passed
             from datetime import date
@@ -782,9 +796,9 @@ def get_monthly_defaulters():
                     result[m] = 0
                     continue
                 count = 0
-                for s in students:
-                    sid = s[0]
-                    if (sid, m) not in paid_set:
+                for sid, cls in students:
+                    required_amount = _get_fee_for_month(fee_settings, cls, m)
+                    if round(required_amount - paid_totals.get((sid, m), 0.0), 2) > 0:
                         count += 1
                 result[m] = count
 
